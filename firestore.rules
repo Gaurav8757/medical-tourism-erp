@@ -1,0 +1,153 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ── Helper Functions ──────────────────────────────────────────────────────
+
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    function getUserData() {
+      return get(/databases/$(database)/documents/users/$(request.auth.uid)).data;
+    }
+
+    function hasRole(role) {
+      return isAuthenticated() && getUserData().role == role;
+    }
+
+    function isAdmin() {
+      return hasRole('admin');
+    }
+
+    function isCaseManager() {
+      return hasRole('case_manager');
+    }
+
+    function isAdminOrCaseManager() {
+      return isAdmin() || isCaseManager();
+    }
+
+    function isPatient(patientId) {
+      return request.auth.uid == patientId;
+    }
+
+    function isAssignedHospital(hospitalId) {
+      return hasRole('hospital') && getUserData().hospitalId == hospitalId;
+    }
+
+    function isAssignedAgent(agentId) {
+      return hasRole('agent') && getUserData().agentId == agentId;
+    }
+
+    function isAssignedDoctor(doctorId) {
+      return hasRole('doctor') && getUserData().doctorId == doctorId;
+    }
+
+    // ── Users Collection ──────────────────────────────────────────────────────
+    // Each staff/patient has a user doc with their role.
+    match /users/{userId} {
+      // Users can only read their own profile
+      allow read: if isAuthenticated() && request.auth.uid == userId;
+      // Only admins can create or update user profiles (or Cloud Functions via Admin SDK)
+      allow create, update, delete: if isAdmin();
+    }
+
+    // ── Patients Collection ────────────────────────────────────────────────────
+    match /patients/{patientId} {
+      allow read: if isAdminOrCaseManager()
+                  || isPatient(patientId)
+                  || isAssignedHospital(resource.data.hospitalId)
+                  || isAssignedAgent(resource.data.agentId)
+                  || isAssignedDoctor(resource.data.doctorId);
+
+      allow create: if isAdminOrCaseManager();
+
+      allow update: if isAdminOrCaseManager()
+                    || (isPatient(patientId)
+                        && request.resource.data.diff(resource.data).affectedKeys()
+                           .hasOnly(['allergies', 'medications', 'emergencyContact']));
+
+      allow delete: if isAdmin();
+
+      // Documents sub-collection -----------------------------------------------
+      match /documents/{docId} {
+        allow read: if isAdminOrCaseManager()
+                    || isPatient(patientId)
+                    || isAssignedHospital(get(/databases/$(database)/documents/patients/$(patientId)).data.hospitalId)
+                    || isAssignedDoctor(get(/databases/$(database)/documents/patients/$(patientId)).data.doctorId);
+
+        allow create: if isAdminOrCaseManager() || isPatient(patientId);
+        allow update, delete: if isAdminOrCaseManager();
+      }
+
+      // Messages sub-collection ------------------------------------------------
+      match /messages/{messageId} {
+        allow read: if isAdminOrCaseManager()
+                    || isPatient(patientId)
+                    || isAssignedHospital(get(/databases/$(database)/documents/patients/$(patientId)).data.hospitalId);
+
+        allow create: if isAdminOrCaseManager() || isPatient(patientId);
+        allow update: if isAdminOrCaseManager();
+        allow delete: if isAdmin();
+      }
+
+      // Pipeline sub-collection (stage transition audit log) -------------------
+      match /pipeline/{entryId} {
+        allow read: if isAdminOrCaseManager() || isPatient(patientId);
+        // Written only by Cloud Functions (Admin SDK bypasses rules)
+        allow write: if isAdmin();
+      }
+    }
+
+    // ── Appointments Collection ────────────────────────────────────────────────
+    match /appointments/{appointmentId} {
+      allow read: if isAdminOrCaseManager()
+                  || isPatient(resource.data.patientId)
+                  || isAssignedDoctor(resource.data.doctorId);
+
+      allow create, delete: if isAdminOrCaseManager();
+      allow update: if isAdminOrCaseManager()
+                    || isAssignedDoctor(resource.data.doctorId);
+    }
+
+    // ── Invoices Collection ────────────────────────────────────────────────────
+    match /invoices/{invoiceId} {
+      allow read: if isAdminOrCaseManager()
+                  || isPatient(resource.data.patientId)
+                  || isAssignedAgent(resource.data.agentId);
+
+      allow create, delete: if isAdminOrCaseManager();
+
+      allow update: if isAdminOrCaseManager()
+                    || (isPatient(resource.data.patientId)
+                        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'paidAt'])
+                        && request.resource.data.status == 'paid');
+    }
+
+    // ── Tasks Collection ──────────────────────────────────────────────────────
+    // Tasks are created by Cloud Functions during stage transitions.
+    match /tasks/{taskId} {
+      // Admins and case managers can read/write all tasks
+      allow read, write: if isAdminOrCaseManager();
+      // The assigned user can mark a task done (update status only)
+      allow update: if isAuthenticated()
+                    && request.auth.uid == resource.data.assignedTo
+                    && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status']);
+    }
+
+    // ── Notifications Collection ──────────────────────────────────────────────
+    match /notifications/{notifId} {
+      // Admins and case managers can read all notifications
+      allow read: if isAdminOrCaseManager()
+                  || (isAuthenticated() && resource.data.userId == request.auth.uid);
+      // Mark own notification as read
+      allow update: if isAuthenticated()
+                    && resource.data.userId == request.auth.uid
+                    && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['read']);
+      // Only Cloud Functions (Admin SDK) create notifications
+      allow create, delete: if isAdmin();
+    }
+  }
+}
